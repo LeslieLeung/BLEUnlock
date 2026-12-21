@@ -2,6 +2,7 @@ import Cocoa
 
 private let KEY = "lastUpdateCheck"
 private let INTERVAL = 24.0 * 60 * 60
+private let updateStateLock = NSLock()
 private var notified = false
 private var lastCheckAt = UserDefaults.standard.double(forKey: KEY)
 private let releasesURL = URL(string: "https://api.github.com/repos/Skyearn/BLEUnlock/releases/latest")!
@@ -36,9 +37,11 @@ private struct ReleaseInfo {
 func checkUpdate(force: Bool = false, completion: ((UpdateCheckResult) -> Void)? = nil) {
     if !force {
         guard automaticUpdateChecksEnabled() else { return }
-        guard !notified else { return }
-        let now = NSDate().timeIntervalSince1970
-        guard now - lastCheckAt >= INTERVAL else { return }
+        let now = Date().timeIntervalSince1970
+        updateStateLock.lock()
+        let shouldCheck = !notified && (now - lastCheckAt >= INTERVAL)
+        updateStateLock.unlock()
+        guard shouldCheck else { return }
     }
     doCheckUpdate(force: force, completion: completion)
 }
@@ -61,7 +64,7 @@ func pendingUpdate() -> PendingUpdate? {
     }
 
     if let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-       normalizedVersion(currentVersion) == normalizedVersion(version) {
+       !isVersionNewer(version, than: currentVersion) {
         clearPendingUpdate()
         return nil
     }
@@ -107,8 +110,11 @@ private func doCheckUpdate(force: Bool, completion: ((UpdateCheckResult) -> Void
             return
         }
 
-        lastCheckAt = NSDate().timeIntervalSince1970
-        UserDefaults.standard.set(lastCheckAt, forKey: KEY)
+        let now = Date().timeIntervalSince1970
+        updateStateLock.lock()
+        lastCheckAt = now
+        updateStateLock.unlock()
+        UserDefaults.standard.set(now, forKey: KEY)
         let result = compareVersions(releaseInfo: releaseInfo, shouldNotify: !force)
         completion?(result)
     }
@@ -144,15 +150,57 @@ private func normalizedVersion(_ version: String) -> String {
     return trimmed
 }
 
+private func parseVersion(_ version: String) -> (core: [Int], prerelease: String?)? {
+    let normalized = normalizedVersion(version)
+    let withoutBuild = normalized.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? normalized
+    let parts = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+    guard let corePart = parts.first, !corePart.isEmpty else { return nil }
+    let coreComponents = corePart.split(separator: ".").map { Int($0) }
+    guard !coreComponents.isEmpty, coreComponents.allSatisfy({ $0 != nil }) else { return nil }
+    let prerelease = parts.count > 1 ? String(parts[1]) : nil
+    return (coreComponents.compactMap { $0 }, prerelease)
+}
+
+func isVersionNewer(_ candidate: String, than current: String) -> Bool {
+    if let candidateParsed = parseVersion(candidate), let currentParsed = parseVersion(current) {
+        let count = max(candidateParsed.core.count, currentParsed.core.count)
+        for index in 0..<count {
+            let candidateValue = index < candidateParsed.core.count ? candidateParsed.core[index] : 0
+            let currentValue = index < currentParsed.core.count ? currentParsed.core[index] : 0
+            if candidateValue != currentValue {
+                return candidateValue > currentValue
+            }
+        }
+        switch (candidateParsed.prerelease, currentParsed.prerelease) {
+        case (nil, nil):
+            return false
+        case (nil, .some):
+            return true
+        case (.some, nil):
+            return false
+        case (.some(let candidatePre), .some(let currentPre)):
+            return candidatePre.compare(currentPre, options: .numeric) == .orderedDescending
+        }
+    }
+    return normalizedVersion(candidate).compare(normalizedVersion(current), options: .numeric) == .orderedDescending
+}
+
 private func compareVersions(releaseInfo: ReleaseInfo, shouldNotify: Bool) -> UpdateCheckResult {
     guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
         return .failure("Missing app version")
     }
 
-    if normalizedVersion(version) != normalizedVersion(releaseInfo.version) {
+    if isVersionNewer(releaseInfo.version, than: version) {
         if shouldNotify {
-            notifyUpdateAvailable()
+            updateStateLock.lock()
+            let shouldDeliverNotification = !notified
             notified = true
+            updateStateLock.unlock()
+            if shouldDeliverNotification {
+                DispatchQueue.main.async {
+                    notifyUpdateAvailable()
+                }
+            }
         }
         return .available(version: releaseInfo.version,
                           downloadURL: latestDMGDownloadURL(from: releaseInfo.assets),
