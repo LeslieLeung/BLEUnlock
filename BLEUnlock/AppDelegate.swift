@@ -2095,16 +2095,14 @@ struct DeviceMenuItemView {
             return
         }
         
-        let query: [String: Any] = [
-            String(kSecClass): kSecClassGenericPassword,
-            String(kSecAttrAccount): NSUserName(),
-            String(kSecAttrService): currentKeychainServiceIdentifier(),
-            String(kSecAttrLabel): "BLEUnlock",
-            String(kSecAttrAccessible): kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            String(kSecValueData): pw,
-        ]
-        SecItemDelete(query as CFDictionary)
-        let status = SecItemAdd(query as CFDictionary, nil)
+        let deleteQuery = keychainQuery(service: currentKeychainServiceIdentifier())
+        var addQuery = deleteQuery
+        addQuery[String(kSecAttrLabel)] = "BLEUnlock"
+        addQuery[String(kSecAttrAccessible)] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        addQuery[String(kSecValueData)] = pw
+
+        SecItemDelete(deleteQuery as CFDictionary)
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else {
             let err = SecCopyErrorMessageString(status, nil)
             errorModal("Failed to store password to Keychain", info: err as String? ?? "Status \(status)")
