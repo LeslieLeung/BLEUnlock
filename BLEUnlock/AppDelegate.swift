@@ -175,6 +175,7 @@ struct DeviceMenuItemView {
     var wakeOnProximityMenuItem: NSMenuItem?
     var wakeWithoutUnlockingMenuItem: NSMenuItem?
     var triggerWatchUnlockMenuItem: NSMenuItem?
+    var launchAtLoginMenuItem: NSMenuItem?
     /// Serial queue for ServiceManagement XPC calls to avoid concurrent smd requests.
     let smdQueue = DispatchQueue(label: "com.github.Skyearn.BLEUnlock.smd")
     let prefs = UserDefaults.standard
@@ -228,6 +229,7 @@ struct DeviceMenuItemView {
             mainMenuIsOpen = true
             updateMonitorStatusItems()
             wakeOnProximityMenuItem?.state = prefs.bool(forKey: "wakeOnProximity") ? .on : .off
+            refreshLaunchAtLoginMenuItemState()
         } else if menu == wakeSettingsMenu {
             wakeWithoutUnlockingMenuItem?.state = prefs.bool(forKey: "wakeWithoutUnlocking") ? .on : .off
             triggerWatchUnlockMenuItem?.state = prefs.bool(forKey: "triggerWatchUnlock") ? .on : .off
@@ -2293,17 +2295,17 @@ struct DeviceMenuItemView {
     }
 
     @objc func toggleLaunchAtLogin(_ menuItem: NSMenuItem) {
-        let targetEnabled = !isLaunchAtLoginEnabled()
+        let targetEnabled = menuItem.state != .on
         menuItem.state = targetEnabled ? .on : .off
         // SMAppService XPC — offload to serial queue. Revert on failure.
         smdQueue.async { [weak self, weak menuItem] in
             guard let self = self else { return }
             let ok = self.setLaunchAtLogin(targetEnabled)
-            if ok {
-                self.prefs.set(targetEnabled, forKey: "launchAtLogin")
-            } else {
+            let actualEnabled = ok ? targetEnabled : self.isLaunchAtLoginEnabled()
+            self.prefs.set(actualEnabled, forKey: "launchAtLogin")
+            if !ok {
                 DispatchQueue.main.async {
-                    menuItem?.state = targetEnabled ? .off : .on
+                    menuItem?.state = actualEnabled ? .on : .off
                 }
             }
         }
@@ -2629,13 +2631,10 @@ struct DeviceMenuItemView {
         item.state = prefs.bool(forKey: "passiveMode") ? .on : .off
         
         item = mainMenu.addItem(withTitle: t("launch_at_login"), action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        launchAtLoginMenuItem = item
         // Defer smd XPC to serial queue to avoid blocking main thread / concurrent smd calls.
         item.state = .off
-        smdQueue.async { [weak self, weak item] in
-            guard let self else { return }
-            let enabled = self.isLaunchAtLoginEnabled()
-            DispatchQueue.main.async { item?.state = enabled ? .on : .off }
-        }
+        refreshLaunchAtLoginMenuItemState()
         
         mainMenu.addItem(withTitle: t("set_rssi_threshold"), action: #selector(setRSSIThreshold),
                          keyEquivalent: "")
@@ -2722,7 +2721,24 @@ struct DeviceMenuItemView {
     }
 
     func isLaunchAtLoginEnabled() -> Bool {
+        if #available(macOS 13.0, *) {
+            let status = SMAppService.mainApp.status
+            return status == .enabled || status == .requiresApproval
+        }
         return prefs.bool(forKey: "launchAtLogin")
+    }
+
+    func refreshLaunchAtLoginMenuItemState() {
+        smdQueue.async { [weak self] in
+            guard let self else { return }
+            let enabled = self.isLaunchAtLoginEnabled()
+            if enabled != self.prefs.bool(forKey: "launchAtLogin") {
+                self.prefs.set(enabled, forKey: "launchAtLogin")
+            }
+            DispatchQueue.main.async {
+                self.launchAtLoginMenuItem?.state = enabled ? .on : .off
+            }
+        }
     }
 
     // Clean up ALL legacy login items: old SMLoginItemSetEnabled entries
@@ -2761,7 +2777,9 @@ struct DeviceMenuItemView {
                 return true
             } catch {
                 if showErrors {
-                    errorModal("Failed to update Launch at Login", info: error.localizedDescription)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.errorModal("Failed to update Launch at Login", info: error.localizedDescription)
+                    }
                 } else {
                     print("Launch at Login update failed: \(error.localizedDescription)")
                 }
@@ -2771,7 +2789,9 @@ struct DeviceMenuItemView {
 
         let ok = SMLoginItemSetEnabled(launcherBundleIdentifier() as CFString, enabled)
         if !ok && showErrors {
-            errorModal("Failed to update Launch at Login")
+            DispatchQueue.main.async { [weak self] in
+                self?.errorModal("Failed to update Launch at Login")
+            }
         }
         return ok
     }
